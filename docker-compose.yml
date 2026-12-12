@@ -1,0 +1,28 @@
+services:
+  livekit:
+    image: livekit/livekit-server:latest
+    command: --dev --bind 0.0.0.0
+    # --dev: API key "devkey" / secret "secret" 고정, 로컬 전용
+    ports:
+      - "7880:7880"   # signaling (ws)
+      - "7881:7881"   # WebRTC TCP
+      - "7882:7882/udp"
+
+  postgres:
+    image: pgvector/pgvector:pg16
+    environment:
+      POSTGRES_USER: aif
+      POSTGRES_PASSWORD: aif
+      POSTGRES_DB: aif
+    ports:
+      - "5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+
+  redis:
+    image: redis:7-alpine
+    ports:
+      - "6379:6379"
+
+volumes:
+  pgdata:

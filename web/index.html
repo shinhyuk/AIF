@@ -1,0 +1,52 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AIF 통화 테스트</title>
+<style>
+  body { font-family: system-ui, sans-serif; max-width: 420px; margin: 40px auto; padding: 0 16px; }
+  label { display: block; margin-top: 12px; font-size: 14px; }
+  input { width: 100%; padding: 8px; box-sizing: border-box; }
+  button { margin-top: 20px; width: 100%; padding: 14px; font-size: 16px; border: 0; border-radius: 8px; color: #fff; background: #1f9d55; }
+  button.hangup { background: #d64545; }
+  #status { margin-top: 16px; font-size: 14px; color: #555; }
+</style>
+</head>
+<body>
+<h1>AIF 통화 테스트</h1>
+<label>LiveKit URL <input id="url" value="ws://localhost:7880"></label>
+<label>토큰 (agent/scripts/make_token.py 출력) <input id="token"></label>
+<button id="call">전화 걸기</button>
+<div id="status">대기 중</div>
+
+<script type="module">
+import { Room, RoomEvent, Track } from "https://cdn.jsdelivr.net/npm/livekit-client@2/+esm";
+
+const btn = document.getElementById("call");
+const status = document.getElementById("status");
+let room = null;
+
+btn.onclick = async () => {
+  if (room) { await room.disconnect(); return; }
+  room = new Room();
+  room.on(RoomEvent.TrackSubscribed, (track) => {
+    if (track.kind === Track.Kind.Audio) document.body.appendChild(track.attach());
+  });
+  room.on(RoomEvent.ParticipantConnected, () => { status.textContent = "통화 중"; });
+  room.on(RoomEvent.Disconnected, () => {
+    room = null; btn.textContent = "전화 걸기"; btn.classList.remove("hangup"); status.textContent = "통화 종료";
+  });
+  try {
+    status.textContent = "연결 중…";
+    await room.connect(document.getElementById("url").value, document.getElementById("token").value.trim());
+    await room.localParticipant.setMicrophoneEnabled(true);
+    btn.textContent = "끊기"; btn.classList.add("hangup");
+    status.textContent = "친구를 부르는 중…";
+  } catch (e) {
+    status.textContent = "연결 실패: " + e.message; room = null;
+  }
+};
+</script>
+</body>
+</html>
