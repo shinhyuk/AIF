@@ -9,9 +9,11 @@ from __future__ import annotations
 
 import logging
 import os
+from urllib.parse import urlparse
 
 from dotenv import load_dotenv
 from livekit.agents import (
+    NOT_GIVEN,
     Agent,
     AgentServer,
     AgentSession,
@@ -72,7 +74,17 @@ def prewarm(proc: JobProcess) -> None:
     proc.userdata["vad"] = silero.VAD.load()
 
 
-server = AgentServer(setup_fnc=prewarm)
+def livekit_http_proxy():
+    """로컬 LiveKit이면 프록시를 끈다.
+
+    livekit-agents 워커는 NO_PROXY를 보지 않고 HTTPS_PROXY를 그대로 쓴다. 프록시가 있는
+    환경에서 ws://localhost:7880 접속까지 프록시로 나가 405로 실패하는 것을 막는다.
+    """
+    host = urlparse(_env("LIVEKIT_URL", "") or "").hostname
+    return None if host in {"localhost", "127.0.0.1", "::1"} else NOT_GIVEN
+
+
+server = AgentServer(setup_fnc=prewarm, http_proxy=livekit_http_proxy())
 
 
 @server.rtc_session()
