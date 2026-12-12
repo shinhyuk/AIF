@@ -46,6 +46,9 @@ def build_stt() -> openai.STT:
     kwargs = {"model": _env("AIF_STT_MODEL", "gpt-4o-mini-transcribe"), "language": "ko"}
     if base_url := _env("AIF_STT_BASE_URL"):
         kwargs["base_url"] = base_url  # 자체 호스팅 OpenAI 호환 STT 서버
+    if (realtime := _env("AIF_STT_REALTIME")) is not None:
+        # 스트리밍 전사: 말하는 동안 중간 결과가 나와 발화 끝 뒤 STT 확정 대기가 줄어든다
+        kwargs["use_realtime"] = realtime.lower() in ("1", "true", "on")
     return openai.STT(**kwargs)
 
 
@@ -53,6 +56,8 @@ def build_tts() -> openai.TTS:
     kwargs = {
         "model": _env("AIF_TTS_MODEL", "gpt-4o-mini-tts"),
         "voice": _env("AIF_TTS_VOICE", "alloy"),
+        # pcm은 디코딩이 없어 mp3(플러그인 기본)보다 첫 오디오가 빠르다 (실측 p50 587→488ms)
+        "response_format": _env("AIF_TTS_FORMAT", "pcm"),
     }
     if base_url := _env("AIF_TTS_BASE_URL"):
         kwargs["base_url"] = base_url  # 자체 호스팅 OpenAI 호환 TTS 서버
