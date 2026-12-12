@@ -58,16 +58,27 @@ class LatencyTracker:
         self._maybe_flush(t)
 
     def on_llm(self, speech_id: str, ttft: float) -> None:
+        if ttft < 0:  # 생성이 없었던 발화 (미리 만든 음성 재생 등)
+            return
         t = self._turn(speech_id)
         if t.llm_ttft is None:  # 한 턴에 LLM 호출이 여럿이면 첫 호출만
             t.llm_ttft = ttft
         self._maybe_flush(t)
 
     def on_tts(self, speech_id: str, ttfb: float) -> None:
+        if ttfb < 0:  # 합성 없이 재생한 맞장구 음성은 -1로 들어온다
+            return
         t = self._turn(speech_id)
         if t.tts_ttfb is None:  # 첫 문장 합성만 체감 지연에 해당
             t.tts_ttfb = ttfb
         self._maybe_flush(t)
+
+    def on_interject(self, kind: str, turn_speech: float) -> None:
+        """맞장구·끼어들기 발생 기록. 턴 지연(total) 계산에는 넣지 않는다."""
+        rec = {"type": "interject", "kind": kind, "turn_speech": round(turn_speech, 2),
+               "ts": time.time(), "call_id": self.call_id}
+        with self.log_path.open("a", encoding="utf-8") as f:
+            f.write(json.dumps(rec, ensure_ascii=False) + "\n")
 
     def _maybe_flush(self, t: TurnLatency) -> None:
         if not t.complete:

@@ -38,7 +38,10 @@ def summarize(records: list[dict]) -> dict[str, dict[str, float]]:
 
 
 def main(path: str) -> int:
-    records = [json.loads(line) for line in Path(path).read_text(encoding="utf-8").splitlines() if line]
+    rows = [json.loads(line) for line in Path(path).read_text(encoding="utf-8").splitlines() if line]
+    # 맞장구·끼어들기 기록은 턴 지연이 아니므로 따로 센다. total은 실제 응답 기준이다.
+    records = [r for r in rows if r.get("type", "turn") == "turn"]
+    interjects = [r for r in rows if r.get("type") == "interject"]
     if not records:
         print("기록된 턴이 없습니다.")
         return 1
@@ -50,7 +53,10 @@ def main(path: str) -> int:
         print(f"{key:<10} {s['p50']*1000:>6.0f}ms {s['p95']*1000:>5.0f}ms {BUDGET[key]*1000:>5.0f}ms  {verdict}")
     if "total" in summary:
         passed = summary["total"]["p50"] <= GATE_A_P50
-        print(f"\n관문 A (total p50 ≤ {GATE_A_P50*1000:.0f}ms): {'통과' if passed else '미통과'}")
+        print(f"\n관문 A (total p50 ≤ {GATE_A_P50*1000:.0f}ms, 맞장구 제외 실제 응답 기준): {'통과' if passed else '미통과'}")
+    if interjects:
+        acks = sum(r["kind"] == "ack" for r in interjects)
+        print(f"맞장구 {acks}회, 끼어들기 {len(interjects) - acks}회 (턴 {len(records)}개 동안)")
     return 0
 
 

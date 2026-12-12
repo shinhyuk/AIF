@@ -44,7 +44,11 @@ UTTERANCES = [
     "커피를 너무 많이 마셔서 잠이 안 올 것 같아.",
     "운동을 다시 시작해볼까 고민 중이야.",
     "고마워, 얘기하니까 좀 낫다.",
+    # 문장 사이에 멈춤이 있는 긴 발화: 중간 맞장구·끼어들기가 나오는지 본다
+    ["오늘 진짜 웃긴 일 있었어.", "회사 엘리베이터에서 팀장님을 만났는데,", "내가 인사를 한다는 게 그만 반말로 해버린 거야.", "팀장님이 잠깐 멈칫하더니 그냥 웃으시더라."],
+    ["요즘 이사 갈까 고민 중이야.", "지금 집이 회사랑 너무 멀어서 출퇴근만 왕복 세 시간이거든.", "근데 회사 근처는 월세가 너무 비싸."],
 ]
+PAUSE_BETWEEN = 0.8  # 긴 발화의 문장 사이 멈춤 (VAD 발화 끝이 판정될 만큼)
 
 CACHE = ROOT / "logs" / "sim_utterances"
 OUT = ROOT / "logs" / "sim_calls.jsonl"
@@ -54,9 +58,21 @@ AGENT_DONE_SILENCE = 1.2  # 에이전트가 이만큼 조용하면 말이 끝난
 REPLY_TIMEOUT = 15.0
 
 
-async def synth(text: str, idx: int) -> np.ndarray:
+async def synth_utterance(item: str | list[str], idx: int) -> np.ndarray:
+    if isinstance(item, str):
+        return await synth(item, f"{idx:02d}")
+    gap = np.zeros(int(SR * PAUSE_BETWEEN), dtype=np.int16)
+    parts = []
+    for j, text in enumerate(item):
+        if j:
+            parts.append(gap)
+        parts.append(await synth(text, f"{idx:02d}_{j}"))
+    return np.concatenate(parts)
+
+
+async def synth(text: str, key: str) -> np.ndarray:
     CACHE.mkdir(parents=True, exist_ok=True)
-    path = CACHE / f"{idx:02d}.pcm"
+    path = CACHE / f"{key}.pcm"
     if not path.exists():
         from openai import AsyncOpenAI
 
@@ -68,15 +84,28 @@ async def synth(text: str, idx: int) -> np.ndarray:
             response_format="pcm",
         )
         path.write_bytes(resp.content)
-    return np.frombuffer(path.read_bytes(), dtype=np.int16)
+    return trim_silence(np.frombuffer(path.read_bytes(), dtype=np.int16))
+
+
+def trim_silence(pcm: np.ndarray, threshold: float = SPEECH_RMS) -> np.ndarray:
+    """TTS가 붙인 앞뒤 무음을 잘라 문장 사이 멈춤 길이를 PAUSE_BETWEEN으로 맞춘다."""
+    n = len(pcm) // FRAME
+    rms = np.sqrt((pcm[: n * FRAME].astype(np.float32) ** 2).reshape(n, FRAME).mean(axis=1))
+    voiced = np.flatnonzero(rms > threshold)
+    if voiced.size == 0:
+        return pcm
+    return pcm[voiced[0] * FRAME : (voiced[-1] + 1) * FRAME]
+
+
+ONSET_GAP = 0.2  # 이만큼 조용하다가 다시 소리가 나면 새 발화 시작으로 본다
 
 
 class AgentEar:
-    """에이전트 오디오를 듣고 첫 소리·말 끝 시점을 잡는다."""
+    """에이전트 오디오를 듣고 발화 시작(onset)·말 끝 시점을 잡는다."""
 
     def __init__(self) -> None:
         self.last_voice = 0.0
-        self.first_voice = 0.0  # voice_event가 set된 순간의 시각
+        self.onsets: list[float] = []
         self.voice_event = asyncio.Event()
 
     async def listen(self, track: rtc.Track) -> None:
@@ -84,10 +113,21 @@ class AgentEar:
         async for ev in stream:
             pcm = np.frombuffer(ev.frame.data, dtype=np.int16).astype(np.float32)
             if pcm.size and np.sqrt(np.mean(pcm**2)) > SPEECH_RMS:
-                self.last_voice = time.perf_counter()
-                if not self.voice_event.is_set():
-                    self.first_voice = self.last_voice
-                    self.voice_event.set()
+                now = time.perf_counter()
+                if now - self.last_voice > ONSET_GAP:
+                    self.onsets.append(now)
+                self.last_voice = now
+                self.voice_event.set()
+
+    async def wait_onset_after(self, t: float, timeout: float) -> float | None:
+        """t 이후 처음 시작된 에이전트 발화 시각. 내 발화 도중의 맞장구는 제외된다."""
+        deadline = time.perf_counter() + timeout
+        while time.perf_counter() < deadline:
+            for o in self.onsets:
+                if o > t:
+                    return o
+            await asyncio.sleep(0.01)
+        return None
 
     async def wait_quiet(self, quiet: float = AGENT_DONE_SILENCE, timeout: float = 30.0) -> None:
         start = time.perf_counter()
@@ -133,7 +173,7 @@ async def keep_silence(source: rtc.AudioSource, stop: asyncio.Event) -> None:
 
 
 async def main(turns: int) -> int:
-    clips = [await synth(t, i) for i, t in enumerate(UTTERANCES[:turns])]
+    clips = [await synth_utterance(t, i) for i, t in enumerate(UTTERANCES[:turns])]
     room_name = f"sim-{uuid.uuid4().hex[:8]}"
     token = (
         api.AccessToken(os.getenv("LIVEKIT_API_KEY", "devkey"), os.getenv("LIVEKIT_API_SECRET", "secret"))
@@ -171,18 +211,23 @@ async def main(turns: int) -> int:
     for i, (text, pcm) in enumerate(zip(UTTERANCES, clips)):
         stop_idle.set()
         await idle
-        ear.voice_event.clear()
+        start_ts = time.perf_counter()
         end_ts = await play(source, pcm, tail_silence=0.0)
         stop_idle = asyncio.Event()
         idle = asyncio.create_task(keep_silence(source, stop_idle))
-        try:
-            await asyncio.wait_for(ear.voice_event.wait(), timeout=REPLY_TIMEOUT)
-            latency = ear.first_voice - end_ts
-        except asyncio.TimeoutError:
-            latency = None
-        print(f"[{i+1}/{len(clips)}] {text}  → {'무응답' if latency is None else f'{latency*1000:.0f}ms'}")
+        during = sum(start_ts < o <= end_ts for o in ear.onsets)  # 내가 말하는 동안 에이전트가 낸 소리
+        onset = await ear.wait_onset_after(end_ts, REPLY_TIMEOUT)
+        latency = None if onset is None else onset - end_ts
+        label = text if isinstance(text, str) else " / ".join(text)
+        print(
+            f"[{i+1}/{len(clips)}] {label[:40]}  → "
+            f"{'무응답' if latency is None else f'{latency*1000:.0f}ms'}"
+            f"{f'  (발화 중 에이전트 소리 {during}회)' if during else ''}"
+        )
         with OUT.open("a", encoding="utf-8") as f:
-            f.write(json.dumps({"call_id": room_name, "turn": i, "client_latency": latency, "ts": time.time()}) + "\n")
+            # client_latency: 내 발화 끝 → 에이전트 첫 소리(쿠션 맞장구 포함). 실제 응답 기준 지연은 latency.jsonl의 total
+            f.write(json.dumps({"call_id": room_name, "turn": i, "client_latency": latency,
+                                "agent_sounds_during": during, "ts": time.time()}) + "\n")
         await ear.wait_quiet()
         await asyncio.sleep(0.5)
 

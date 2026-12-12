@@ -44,3 +44,27 @@ def test_instructions_include_ai_disclosure_rule():
     assert "존댓말" in text
     with pytest.raises(ValueError):
         build_instructions("haru", "unknown")
+
+
+def test_interject_records_do_not_count_as_turns(tmp_path):
+    log = tmp_path / "lat.jsonl"
+    t = LatencyTracker(log)
+    t.on_interject("ack", 2.0)
+    t.on_eou("s1", 0.3, 0.1)
+    t.on_llm("s1", 0.2)
+    t.on_tts("s1", 0.1)
+    rows = [json.loads(line) for line in log.read_text().splitlines()]
+    assert [r.get("type", "turn") for r in rows] == ["interject", "turn"]
+    turns = [r for r in rows if r.get("type", "turn") == "turn"]
+    assert summarize(turns)["total"]["n"] == 1
+
+
+def test_negative_metrics_from_prerecorded_audio_are_ignored(tmp_path):
+    log = tmp_path / "lat.jsonl"
+    t = LatencyTracker(log)
+    t.on_eou("s1", 0.3, 0.1)
+    t.on_llm("s1", 0.2)
+    t.on_tts("s1", -1.0)  # 맞장구 재생
+    assert not log.exists()
+    t.on_tts("s1", 0.1)
+    assert json.loads(log.read_text())["tts_ttfb"] == 0.1

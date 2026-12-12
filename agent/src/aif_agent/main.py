@@ -7,8 +7,10 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import os
+from pathlib import Path
 from urllib.parse import urlparse
 
 from dotenv import load_dotenv
@@ -25,12 +27,14 @@ from livekit.agents import (
 from livekit.plugins import anthropic, openai, silero
 from livekit.plugins.turn_detector.multilingual import MultilingualModel
 
+from aif_agent.interject import ClipBank, InterjectConfig, Interjector, load_fillers
 from aif_agent.latency import LatencyTracker
 from aif_agent.persona import build_instructions
 
 load_dotenv()
 load_dotenv("../.env")
 logger = logging.getLogger("aif")
+_background: set[asyncio.Task] = set()  # 백그라운드 태스크가 GC로 사라지지 않게 참조 유지
 
 
 def _env(key: str, default: str | None = None) -> str | None:
@@ -92,12 +96,14 @@ async def entrypoint(ctx: JobContext) -> None:
     tracker = LatencyTracker(
         _env("AIF_LATENCY_LOG", "../logs/latency.jsonl"), call_id=ctx.room.name
     )
+    tts = build_tts()
+    speech_level = _env("AIF_SPEECH_LEVEL", "banmal")
 
     session = AgentSession(
         vad=ctx.proc.userdata["vad"],
         stt=build_stt(),
         llm=build_llm(),
-        tts=build_tts(),
+        tts=tts,
         turn_handling={
             "turn_detection": MultilingualModel(),
             # 사용자가 말을 끝내기 전부터 LLM 생성을 시작해 체감 지연을 줄인다
@@ -115,6 +121,20 @@ async def entrypoint(ctx: JobContext) -> None:
             tracker.on_llm(m.speech_id, m.ttft)
         elif isinstance(m, metrics.TTSMetrics) and m.speech_id:
             tracker.on_tts(m.speech_id, m.ttfb)
+
+    # 맞장구·끼어들기. 맞장구 음성은 미리 합성해 두고 준비되기 전까지는 내지 않는다.
+    interject_cfg = InterjectConfig.from_env()
+    if interject_cfg.enabled:
+        clips = ClipBank(
+            tts,
+            load_fillers(speech_level),
+            cache_dir=Path(_env("AIF_CLIP_CACHE", "../logs/clips")),
+            max_ms=int(_env("AIF_ACK_MAX_MS", "900")),
+            voice_key=f"{_env('AIF_TTS_BASE_URL', '')}|{_env('AIF_TTS_MODEL', '')}|{_env('AIF_TTS_VOICE', '')}",
+        )
+        _background.add(task := asyncio.create_task(clips.load()))
+        task.add_done_callback(_background.discard)
+        Interjector(session, clips, interject_cfg, on_event=tracker.on_interject).attach()
 
     await ctx.connect()
     # 설계 원칙: 통화 원음은 저장하지 않는다
