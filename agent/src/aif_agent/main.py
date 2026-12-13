@@ -49,6 +49,14 @@ def build_stt() -> openai.STT:
     if (realtime := _env("AIF_STT_REALTIME")) is not None:
         # 스트리밍 전사: 말하는 동안 중간 결과가 나와 발화 끝 뒤 STT 확정 대기가 줄어든다
         kwargs["use_realtime"] = realtime.lower() in ("1", "true", "on")
+    if (silence_ms := _env("AIF_STT_SILENCE_MS")) is not None:
+        # realtime 서버 VAD가 발화 끝으로 보는 침묵 길이 (플러그인 기본 350ms)
+        kwargs["turn_detection"] = {
+            "type": "server_vad",
+            "threshold": 0.5,
+            "prefix_padding_ms": 600,
+            "silence_duration_ms": int(silence_ms),
+        }
     return openai.STT(**kwargs)
 
 
@@ -64,9 +72,18 @@ def build_tts() -> openai.TTS:
     return openai.TTS(**kwargs)
 
 
-def build_llm() -> anthropic.LLM:
+def build_llm():
+    if (stub := _env("AIF_LLM_STUB")) is not None:
+        # 측정 전용: 실제 LLM 없이 STT·TTS 구간만 비교할 때 (total은 관문 A 판정에 쓰지 않음)
+        from aif_agent.stub_llm import StubLLM
+
+        return StubLLM(ttft=float(stub))
     # 짧은 구어체 응답만 필요하므로 토큰 상한을 낮게 잡아 꼬리 지연을 줄인다
-    return anthropic.LLM(model=_env("AIF_LLM_MODEL", "claude-haiku-5-5"), max_tokens=200)
+    kwargs = {"model": _env("AIF_LLM_MODEL", "claude-haiku-5-5"), "max_tokens": 200}
+    # Claude Code 원격 세션에는 ANTHROPIC_API_KEY가 비어서 들어오므로 별도 이름을 먼저 본다
+    if api_key := _env("AIF_ANTHROPIC_API_KEY"):
+        kwargs["api_key"] = api_key
+    return anthropic.LLM(**kwargs)
 
 
 class FriendAgent(Agent):
@@ -80,7 +97,11 @@ class FriendAgent(Agent):
 
 
 def prewarm(proc: JobProcess) -> None:
-    proc.userdata["vad"] = silero.VAD.load()
+    # 일괄 STT는 VAD가 발화 끝을 확정해야 전사를 시작하므로 이 침묵 길이가 지연에 그대로 더해진다.
+    # 턴 종료 자체는 턴 감지 모델이 판단하니 짧게 잡아도 문장 중간에서 끊겨 답하지는 않는다.
+    proc.userdata["vad"] = silero.VAD.load(
+        min_silence_duration=float(_env("AIF_VAD_MIN_SILENCE", "0.55"))
+    )
 
 
 def livekit_http_proxy():
