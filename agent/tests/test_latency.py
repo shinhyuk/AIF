@@ -68,3 +68,14 @@ def test_negative_metrics_from_prerecorded_audio_are_ignored(tmp_path):
     assert not log.exists()
     t.on_tts("s1", 0.1)
     assert json.loads(log.read_text())["tts_ttfb"] == 0.1
+
+
+def test_reply_record_is_separate_from_turns(tmp_path):
+    import json
+
+    from aif_agent.latency import LatencyTracker
+
+    log = tmp_path / "l.jsonl"
+    LatencyTracker(log).on_reply(0.8)
+    rec = json.loads(log.read_text())
+    assert rec["type"] == "reply" and rec["e2e"] == 0.8

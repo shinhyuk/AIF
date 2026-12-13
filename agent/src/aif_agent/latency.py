@@ -80,6 +80,16 @@ class LatencyTracker:
         with self.log_path.open("a", encoding="utf-8") as f:
             f.write(json.dumps(rec, ensure_ascii=False) + "\n")
 
+    def on_reply(self, e2e: float) -> None:
+        """LiveKit이 잰 실제 응답 지연(사용자 발화 끝 → 응답 음성 재생 시작).
+
+        total은 구간 합이라 미리 생성·합성한 겹침을 반영하지 못한다. 맞장구는 대화 기록에
+        들어가지 않아 여기에 잡히지 않는다.
+        """
+        rec = {"type": "reply", "e2e": e2e, "ts": time.time(), "call_id": self.call_id}
+        with self.log_path.open("a", encoding="utf-8") as f:
+            f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+
     def _maybe_flush(self, t: TurnLatency) -> None:
         if not t.complete:
             return

@@ -162,6 +162,14 @@ async def entrypoint(ctx: JobContext) -> None:
         elif isinstance(m, metrics.TTSMetrics) and m.speech_id:
             tracker.on_tts(m.speech_id, m.ttfb)
 
+    @session.on("conversation_item_added")
+    def _on_item(ev) -> None:
+        if getattr(ev.item, "role", None) != "assistant":
+            return
+        e2e = (getattr(ev.item, "metrics", None) or {}).get("e2e_latency")
+        if e2e is not None:
+            tracker.on_reply(e2e)
+
     # 맞장구·끼어들기. 맞장구 음성은 미리 합성해 두고 준비되기 전까지는 내지 않는다.
     interject_cfg = InterjectConfig.from_env()
     if interject_cfg.enabled:
