@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -22,6 +23,7 @@ from livekit.agents import (
     JobContext,
     JobProcess,
     MetricsCollectedEvent,
+    llm,
     metrics,
 )
 from livekit.plugins import anthropic, openai, silero
@@ -29,7 +31,8 @@ from livekit.plugins.turn_detector.multilingual import MultilingualModel
 
 from aif_agent.interject import ClipBank, InterjectConfig, Interjector, load_fillers
 from aif_agent.latency import LatencyTracker
-from aif_agent.persona import build_instructions
+from aif_agent.memory import CallMemory, Embedder, Extractor, MemoryStore
+from aif_agent.persona import build_instructions, persona_display_name
 
 load_dotenv()
 load_dotenv("../.env")
@@ -92,13 +95,60 @@ def build_llm():
 
 
 class FriendAgent(Agent):
-    def __init__(self) -> None:
-        super().__init__(
-            instructions=build_instructions(
-                persona=_env("AIF_PERSONA", "haru"),
-                speech_level=_env("AIF_SPEECH_LEVEL", "banmal"),
-            )
+    def __init__(self, memory: CallMemory | None = None) -> None:
+        instructions = build_instructions(
+            persona=_env("AIF_PERSONA", "haru"),
+            speech_level=_env("AIF_SPEECH_LEVEL", "banmal"),
         )
+        if memory is not None:
+            instructions += "\n\n" + memory.prompt_section()
+        super().__init__(instructions=instructions)
+        self._memory = memory
+        self._recall = _flag("AIF_MEMORY_RECALL", True)
+
+    async def on_user_turn_completed(
+        self, turn_ctx: llm.ChatContext, new_message: llm.ChatMessage
+    ) -> None:
+        # 사용자 말과 관련된 지난 기억을 이 턴에만 덧붙인다 (대화 기록에는 남지 않음)
+        if self._memory is None or not self._recall:
+            return
+        try:
+            note = await self._memory.recall(new_message.text_content or "")
+        except Exception:
+            logger.exception("기억 검색 실패")
+            return
+        if note:
+            turn_ctx.add_message(role="system", content=note)
+
+
+async def open_memory(identity: str, room: str) -> tuple[MemoryStore, CallMemory] | None:
+    """기억 DB에 붙는다. 실패하면 기억 없이 통화한다."""
+    if not _flag("AIF_MEMORY", True):
+        return None
+    try:
+        embedder = Embedder()
+        store = await MemoryStore.connect(
+            _env("AIF_DATABASE_URL", "postgresql://aif:aif@localhost:5432/aif"), embedder.dim
+        )
+        persona = _env("AIF_PERSONA", "haru")
+        memory = await CallMemory.open(
+            store, embedder, identity=identity, persona=persona,
+            persona_name=persona_display_name(persona), room=room,
+        )
+        return store, memory
+    except Exception:
+        logger.exception("기억 DB 연결 실패, 기억 없이 진행")
+        return None
+
+
+def transcript_of(session: AgentSession) -> list[tuple[str, str, datetime]]:
+    rows = []
+    for item in session.history.items:
+        if getattr(item, "type", None) != "message" or item.role not in ("user", "assistant"):
+            continue
+        if text := (item.text_content or "").strip():
+            rows.append((item.role, text, datetime.fromtimestamp(item.created_at, timezone.utc)))
+    return rows
 
 
 def prewarm(proc: JobProcess) -> None:
@@ -185,6 +235,43 @@ async def entrypoint(ctx: JobContext) -> None:
         Interjector(session, clips, interject_cfg, on_event=tracker.on_interject).attach()
 
     await ctx.connect()
+    participant = await ctx.wait_for_participant()
+
+    opened = await open_memory(participant.identity, ctx.room.name)
+    memory = opened[1] if opened else None
+    if opened:
+        store = opened[0]
+
+        saved: asyncio.Future | None = None
+
+        async def _save(reason: str) -> None:
+            # 통화가 끝나면 대화 텍스트를 저장하고 요약·사실·일정을 갱신한다 (원음은 저장하지 않음)
+            try:
+                await memory.finish(transcript_of(session), Extractor(), reason=reason)
+            except Exception:
+                logger.exception("기억 저장 실패")
+            finally:
+                await store.close()
+
+        def save_once(reason: str) -> asyncio.Future:
+            nonlocal saved
+            if saved is None:
+                saved = asyncio.ensure_future(_save(reason))
+            return saved
+
+        @session.on("close")
+        def _on_close(ev) -> None:
+            # 사용자가 끊으면 세션만 닫히고 작업은 남아 있어서, 여기서 저장한 뒤 작업을 끝낸다
+            reason = str(getattr(ev.reason, "value", ev.reason))
+            save_once(reason).add_done_callback(lambda _: ctx.shutdown(reason="call ended"))
+
+        async def _on_shutdown(reason: str) -> None:
+            await save_once(reason)  # 세션 close 없이 작업이 끝나는 경우 대비
+
+        ctx.add_shutdown_callback(_on_shutdown)
+
     # 설계 원칙: 통화 원음은 저장하지 않는다
-    await session.start(agent=FriendAgent(), room=ctx.room, record=False)
-    await session.generate_reply(instructions="전화를 받은 상황이다. 짧게 반갑게 인사해.")
+    await session.start(agent=FriendAgent(memory), room=ctx.room, record=False)
+    await session.generate_reply(
+        instructions="전화를 받은 상황이다. 짧게 반갑게 인사해. 기억나는 일이 있으면 하나만 가볍게 꺼내도 된다."
+    )

@@ -35,3 +35,11 @@ def build_instructions(persona: str, speech_level: str = "banmal") -> str:
     return "\n\n".join(
         [load_persona(persona), f"## 말투\n{SPEECH_LEVELS[speech_level]}", BASE_RULES]
     )
+
+
+def persona_display_name(name: str) -> str:
+    """캐릭터 시트 첫 제목(# 하루)을 이름으로 쓴다."""
+    for line in load_persona(name).splitlines():
+        if line.startswith("# "):
+            return line[2:].strip()
+    return name

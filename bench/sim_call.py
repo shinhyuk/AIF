@@ -12,7 +12,9 @@ LiveKit 방에 사람 참가자로 들어가 차례로 재생한다. 에이전�
 
 from __future__ import annotations
 
+import argparse
 import asyncio
+import hashlib
 import json
 import os
 import sys
@@ -60,19 +62,20 @@ REPLY_TIMEOUT = 15.0
 
 async def synth_utterance(item: str | list[str], idx: int) -> np.ndarray:
     if isinstance(item, str):
-        return await synth(item, f"{idx:02d}")
+        return await synth(item)
     gap = np.zeros(int(SR * PAUSE_BETWEEN), dtype=np.int16)
     parts = []
     for j, text in enumerate(item):
         if j:
             parts.append(gap)
-        parts.append(await synth(text, f"{idx:02d}_{j}"))
+        parts.append(await synth(text))
     return np.concatenate(parts)
 
 
-async def synth(text: str, key: str) -> np.ndarray:
+async def synth(text: str) -> np.ndarray:
     CACHE.mkdir(parents=True, exist_ok=True)
-    path = CACHE / f"{key}.pcm"
+    voice = os.getenv("AIF_SIM_VOICE") or "nova"
+    path = CACHE / f"{hashlib.sha1(f'{voice}|{text}'.encode()).hexdigest()[:16]}.pcm"
     if not path.exists():
         from openai import AsyncOpenAI
 
@@ -172,12 +175,12 @@ async def keep_silence(source: rtc.AudioSource, stop: asyncio.Event) -> None:
             await asyncio.sleep(delay)
 
 
-async def main(turns: int) -> int:
-    clips = [await synth_utterance(t, i) for i, t in enumerate(UTTERANCES[:turns])]
+async def main(utterances: list, identity: str) -> int:
+    clips = [await synth_utterance(t, i) for i, t in enumerate(utterances)]
     room_name = f"sim-{uuid.uuid4().hex[:8]}"
     token = (
         api.AccessToken(os.getenv("LIVEKIT_API_KEY", "devkey"), os.getenv("LIVEKIT_API_SECRET", "secret"))
-        .with_identity("sim-caller")
+        .with_identity(identity)
         .with_grants(api.VideoGrants(room_join=True, room=room_name))
         .to_jwt()
     )
@@ -208,7 +211,7 @@ async def main(turns: int) -> int:
     await ear.wait_quiet()
 
     OUT.parent.mkdir(parents=True, exist_ok=True)
-    for i, (text, pcm) in enumerate(zip(UTTERANCES, clips)):
+    for i, (text, pcm) in enumerate(zip(utterances, clips)):
         stop_idle.set()
         await idle
         start_ts = time.perf_counter()
@@ -240,5 +243,12 @@ async def main(turns: int) -> int:
 
 
 if __name__ == "__main__":
-    n = int(sys.argv[1]) if len(sys.argv) > 1 else len(UTTERANCES)
-    sys.exit(asyncio.run(main(min(n, len(UTTERANCES)))))
+    ap = argparse.ArgumentParser(description="합성 발신자")
+    ap.add_argument("turns", nargs="?", type=int, help="기본 발화 중 앞에서 몇 턴을 쓸지")
+    ap.add_argument("--script", type=Path, help="발화 목록 JSON (문자열 또는 문장 목록의 배열)")
+    ap.add_argument("--identity", default="sim-caller", help="LiveKit 참가자 identity (기억은 이 단위로 쌓인다)")
+    args = ap.parse_args()
+    lines = json.loads(args.script.read_text(encoding="utf-8")) if args.script else UTTERANCES
+    if args.turns:
+        lines = lines[: args.turns]
+    sys.exit(asyncio.run(main(lines, args.identity)))
