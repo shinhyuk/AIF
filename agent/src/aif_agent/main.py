@@ -87,8 +87,15 @@ def build_llm():
         from aif_agent.stub_llm import StubLLM
 
         return StubLLM(ttft=float(stub))
-    # 짧은 구어체 응답만 필요하므로 토큰 상한을 낮게 잡아 꼬리 지연을 줄인다
-    kwargs = {"model": _env("AIF_LLM_MODEL", "claude-haiku-5-5"), "max_tokens": 200}
+    # Haiku 5.5는 생각(thinking)이 기본으로 켜져 있고 그 토큰도 max_tokens에 들어간다.
+    # 상한을 200으로 두었더니 생각만 하다 잘려 한 마디도 못 한 턴이 있었다. 응답 길이는
+    # 프롬프트(1~2문장)로 묶고, 상한은 넉넉히, 생각 깊이는 낮게 둔다.
+    kwargs = {
+        "model": _env("AIF_LLM_MODEL", "claude-haiku-5-5"),
+        "max_tokens": int(_env("AIF_LLM_MAX_TOKENS", "1024")),
+    }
+    if (effort := _env("AIF_LLM_EFFORT", "low")) != "default":
+        kwargs["effort"] = effort
     # Claude Code 원격 세션에는 ANTHROPIC_API_KEY가 비어서 들어오므로 별도 이름을 먼저 본다
     if api_key := _env("AIF_ANTHROPIC_API_KEY"):
         kwargs["api_key"] = api_key
@@ -106,10 +113,15 @@ class FriendAgent(Agent):
         super().__init__(instructions=instructions)
         self._memory = memory
         self._recall = _flag("AIF_MEMORY_RECALL", True)
+        # 사용자 첫 턴에 한 번만 붙일 지시 (AI가 건 전화에서 상대가 "여보세요"로 먼저 말한 경우)
+        self.first_turn_note: str | None = None
 
     async def on_user_turn_completed(
         self, turn_ctx: llm.ChatContext, new_message: llm.ChatMessage
     ) -> None:
+        if note := self.first_turn_note:
+            self.first_turn_note = None
+            turn_ctx.add_message(role="system", content=note)
         # 사용자 말과 관련된 지난 기억을 이 턴에만 덧붙인다 (대화 기록에는 남지 않음)
         if self._memory is None or not self._recall:
             return
@@ -291,5 +303,26 @@ async def entrypoint(ctx: JobContext) -> None:
         ctx.add_shutdown_callback(_on_shutdown)
 
     # 설계 원칙: 통화 원음은 저장하지 않는다
-    await session.start(agent=FriendAgent(memory), room=ctx.room, record=False)
+    agent = FriendAgent(memory)
+    if caller.direction == "out":
+        # 전화를 받은 사람이 먼저 "여보세요"라고 하는 게 자연스럽다. 잠깐 기다려 보고
+        # 상대가 말을 꺼내면 그 말에 대한 답으로 인사하고, 조용하면 우리가 먼저 말한다.
+        agent.first_turn_note = GREETING["out"]
+        spoke = asyncio.Event()
+
+        def _on_user_state(ev) -> None:
+            if ev.new_state == "speaking":
+                spoke.set()
+
+        session.on("user_state_changed", _on_user_state)
+    await session.start(agent=agent, room=ctx.room, record=False)
+    if caller.direction == "out":
+        try:
+            await asyncio.wait_for(spoke.wait(), float(_env("AIF_HELLO_WAIT", "2.5")))
+        except asyncio.TimeoutError:
+            pass
+        session.off("user_state_changed", _on_user_state)
+        if spoke.is_set():
+            return
+        agent.first_turn_note = None
     await session.generate_reply(instructions=GREETING[caller.direction])

@@ -175,7 +175,14 @@ async def keep_silence(source: rtc.AudioSource, stop: asyncio.Event) -> None:
             await asyncio.sleep(delay)
 
 
-async def main(utterances: list, identity: str, outbound: bool = False) -> int:
+async def ear_ready(listeners: list) -> None:
+    while not listeners:
+        await asyncio.sleep(0.05)
+
+
+async def main(
+    utterances: list, identity: str, outbound: bool = False, speak_first: bool = False
+) -> int:
     clips = [await synth_utterance(t, i) for i, t in enumerate(utterances)]
     room_name = f"sim-{uuid.uuid4().hex[:8]}"
     if outbound:
@@ -210,12 +217,21 @@ async def main(utterances: list, identity: str, outbound: bool = False) -> int:
 
     stop_idle = asyncio.Event()
     idle = asyncio.create_task(keep_silence(source, stop_idle))
-    try:
-        await asyncio.wait_for(ear.voice_event.wait(), timeout=30)
-    except asyncio.TimeoutError:
-        print("에이전트가 30초 안에 말하지 않았습니다. 워커가 떠 있는지 확인하세요.")
-        return 1
-    await ear.wait_quiet()
+    if speak_first:
+        # 전화를 받은 사람처럼 에이전트 오디오가 붙자마자 "여보세요"부터 한다
+        try:
+            await asyncio.wait_for(ear_ready(listeners), timeout=30)
+        except asyncio.TimeoutError:
+            print("에이전트가 30초 안에 들어오지 않았습니다. 워커가 떠 있는지 확인하세요.")
+            return 1
+        await asyncio.sleep(0.8)
+    else:
+        try:
+            await asyncio.wait_for(ear.voice_event.wait(), timeout=30)
+        except asyncio.TimeoutError:
+            print("에이전트가 30초 안에 말하지 않았습니다. 워커가 떠 있는지 확인하세요.")
+            return 1
+        await ear.wait_quiet()
 
     OUT.parent.mkdir(parents=True, exist_ok=True)
     for i, (text, pcm) in enumerate(zip(utterances, clips)):
@@ -254,9 +270,11 @@ if __name__ == "__main__":
     ap.add_argument("turns", nargs="?", type=int, help="기본 발화 중 앞에서 몇 턴을 쓸지")
     ap.add_argument("--script", type=Path, help="발화 목록 JSON (문자열 또는 문장 목록의 배열)")
     ap.add_argument("--outbound", action="store_true", help="AI가 먼저 건 전화로 재현")
+    ap.add_argument("--speak-first", action="store_true",
+                    help="에이전트 인사를 기다리지 않고 먼저 말한다 (받는 사람의 '여보세요')")
     ap.add_argument("--identity", default="sim-caller", help="LiveKit 참가자 identity (기억은 이 단위로 쌓인다)")
     args = ap.parse_args()
     lines = json.loads(args.script.read_text(encoding="utf-8")) if args.script else UTTERANCES
     if args.turns:
         lines = lines[: args.turns]
-    sys.exit(asyncio.run(main(lines, args.identity, args.outbound)))
+    sys.exit(asyncio.run(main(lines, args.identity, args.outbound, args.speak_first)))
