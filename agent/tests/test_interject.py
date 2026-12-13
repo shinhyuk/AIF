@@ -49,3 +49,17 @@ def test_trim_clip_removes_leading_silence_and_caps_length():
     assert len(out) <= sr * 0.9
     assert abs(out[: sr * 4 // 100]).max() > 1000  # 앞 무음은 30ms 여유만 남는다
     assert trim_clip(silence.tobytes(), sr, 1, max_ms=900) == b""
+
+
+def test_needs_reply_ignores_cutin_own_message():
+    from types import SimpleNamespace as NS
+
+    from aif_agent.interject import needs_reply
+
+    user = NS(id="u1", role="user")
+    cutin = NS(id="a1", role="assistant")
+    reply = NS(id="a2", role="assistant")
+    assert needs_reply([user, cutin], user, [cutin])
+    assert not needs_reply([user, cutin, reply], user, [cutin])
+    assert not needs_reply([user, cutin, NS(id="u2", role="user")], user, [cutin])
+    assert not needs_reply([cutin], user, [cutin])

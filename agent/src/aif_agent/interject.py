@@ -172,6 +172,24 @@ def trim_clip(pcm: bytes, sr: int, ch: int, *, max_ms: int, threshold: float = 3
     return out.astype(np.int16).tobytes()
 
 
+def needs_reply(items, user_item, own_items=()) -> bool:
+    """끼어들기 뒤 user_item에 아직 아무도 답하지 않았는지.
+
+    끼어들기 자신의 응답은 재생이 끝날 때 기록되므로 user_item보다 뒤에 붙는다. 그것은 답으로 치지 않는다.
+    """
+    ids = [getattr(it, "id", None) for it in items]
+    uid = getattr(user_item, "id", None)
+    if uid not in ids:
+        return False
+    own = {getattr(it, "id", None) for it in own_items}
+    after = items[ids.index(uid) + 1 :]
+    return not any(
+        getattr(it, "role", None) == "user"
+        or (getattr(it, "role", None) == "assistant" and getattr(it, "id", None) not in own)
+        for it in after
+    )
+
+
 async def _frames(frames: list[rtc.AudioFrame]) -> AsyncIterator[rtc.AudioFrame]:
     for f in frames:
         yield f
@@ -229,8 +247,11 @@ class Interjector:
     async def _reply_after(self, handle, user_item) -> None:
         await handle
         await asyncio.sleep(0.3)
-        items = self._s.history.items
-        if items and items[-1] is user_item and self._s.agent_state not in ("thinking", "speaking"):
+        if needs_reply(self._s.history.items, user_item, handle.chat_items) and self._s.agent_state not in (
+            "thinking",
+            "speaking",
+        ):
+            logger.info("reply after cutin")
             self._s.generate_reply()
 
     async def _after_pause(self) -> None:

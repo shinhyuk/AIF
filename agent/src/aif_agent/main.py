@@ -42,13 +42,18 @@ def _env(key: str, default: str | None = None) -> str | None:
     return value if value else default
 
 
+def _flag(key: str, default: bool) -> bool:
+    value = _env(key)
+    return default if value is None else value.lower() in ("1", "true", "on")
+
+
 def build_stt() -> openai.STT:
     kwargs = {"model": _env("AIF_STT_MODEL", "gpt-4o-mini-transcribe"), "language": "ko"}
     if base_url := _env("AIF_STT_BASE_URL"):
         kwargs["base_url"] = base_url  # 자체 호스팅 OpenAI 호환 STT 서버
-    if (realtime := _env("AIF_STT_REALTIME")) is not None:
-        # 스트리밍 전사: 말하는 동안 중간 결과가 나와 발화 끝 뒤 STT 확정 대기가 줄어든다
-        kwargs["use_realtime"] = realtime.lower() in ("1", "true", "on")
+    # 스트리밍 전사(기본): 말하는 동안 중간 결과가 나와 발화 끝 뒤 STT 확정 대기가 줄어든다.
+    # 실측 total p50 2068→1893ms. 일괄 전사는 AIF_STT_REALTIME=0
+    kwargs["use_realtime"] = _flag("AIF_STT_REALTIME", True)
     if (silence_ms := _env("AIF_STT_SILENCE_MS")) is not None:
         # realtime 서버 VAD가 발화 끝으로 보는 침묵 길이 (플러그인 기본 350ms)
         kwargs["turn_detection"] = {
@@ -132,8 +137,17 @@ async def entrypoint(ctx: JobContext) -> None:
         tts=tts,
         turn_handling={
             "turn_detection": MultilingualModel(),
-            # 사용자가 말을 끝내기 전부터 LLM 생성을 시작해 체감 지연을 줄인다
-            "preemptive_generation": {"enabled": True},
+            # 턴 감지 모델이 "끝났다"고 본 뒤에도 이만큼은 기다린다 (플러그인 기본 0.5s)
+            "endpointing": {"min_delay": float(_env("AIF_ENDPOINT_MIN_DELAY", "0.5"))},
+            # 사용자가 말을 끝내기 전부터 LLM 생성을 시작해 체감 지연을 줄인다.
+            # preemptive_tts면 첫 문장 합성까지 미리 해 둔다 (턴이 이어지면 버려짐)
+            "preemptive_generation": {
+                "enabled": True,
+                "preemptive_tts": _flag("AIF_PREEMPTIVE_TTS", False),
+            },
+            # 끼어들기(끊을 수 없는 발화) 중에 한 말도 버리지 않는다. 버리면 사용자 턴이
+            # 기록되지 않아 Interjector가 끼어들기 뒤 응답을 다시 요청할 수 없다.
+            "interruption": {"discard_audio_if_uninterruptible": False},
         },
     )
 
