@@ -43,9 +43,10 @@ class CallMemory:
     async def open(
         cls, store: MemoryStore, embedder: Embedder, *, identity: str, persona: str,
         persona_name: str, room: str, direction: str = "in",
+        channel: str = "app",
     ) -> CallMemory:
         cid = await store.companion_for(identity, persona)
-        call_id = await store.start_call(cid, room, direction)
+        call_id = await store.start_call(cid, room, direction, channel)
         cm = cls(store, embedder, cid, call_id, persona_name)
         cm.facts = await store.facts(cid)
         cm.episodes = await store.episodes(cid, 3)

@@ -29,6 +29,7 @@ from livekit.agents import (
 from livekit.plugins import anthropic, openai, silero
 from livekit.plugins.turn_detector.multilingual import MultilingualModel
 
+from aif_agent import phone
 from aif_agent.interject import ClipBank, InterjectConfig, Interjector, load_fillers
 from aif_agent.latency import LatencyTracker
 from aif_agent.memory import CallMemory, Embedder, Extractor, MemoryStore
@@ -121,7 +122,18 @@ class FriendAgent(Agent):
             turn_ctx.add_message(role="system", content=note)
 
 
-async def open_memory(identity: str, room: str) -> tuple[MemoryStore, CallMemory] | None:
+GREETING = {
+    "in": "전화를 받은 상황이다. 짧게 반갑게 인사해. 기억나는 일이 있으면 하나만 가볍게 꺼내도 된다.",
+    "out": (
+        "네가 먼저 전화를 걸었고 상대가 방금 받았다. 네 이름을 말하며 짧게 인사하고, "
+        "기억나는 일이 있으면 그걸 핑계로 걸었다고 가볍게 말해. 없으면 그냥 목소리 듣고 싶어서 걸었다고 해."
+    ),
+}
+
+
+async def open_memory(
+    identity: str, room: str, direction: str = "in", channel: str = "app"
+) -> tuple[MemoryStore, CallMemory] | None:
     """기억 DB에 붙는다. 실패하면 기억 없이 통화한다."""
     if not _flag("AIF_MEMORY", True):
         return None
@@ -134,6 +146,7 @@ async def open_memory(identity: str, room: str) -> tuple[MemoryStore, CallMemory
         memory = await CallMemory.open(
             store, embedder, identity=identity, persona=persona,
             persona_name=persona_display_name(persona), room=room,
+            direction=direction, channel=channel,
         )
         return store, memory
     except Exception:
@@ -236,8 +249,15 @@ async def entrypoint(ctx: JobContext) -> None:
 
     await ctx.connect()
     participant = await ctx.wait_for_participant()
+    caller = phone.identify(participant, ctx.room.metadata)
+    shown = phone.mask_number(caller.identity) if caller.channel == "pstn" else caller.identity
+    logger.info("통화 시작: %s %s %s", caller.channel, caller.direction, shown)
+    if caller.direction == "out" and not await phone.wait_answered(ctx.room, participant):
+        logger.info("상대가 받지 않음")
+        ctx.shutdown(reason="no answer")
+        return
 
-    opened = await open_memory(participant.identity, ctx.room.name)
+    opened = await open_memory(caller.identity, ctx.room.name, caller.direction, caller.channel)
     memory = opened[1] if opened else None
     if opened:
         store = opened[0]
@@ -272,6 +292,4 @@ async def entrypoint(ctx: JobContext) -> None:
 
     # 설계 원칙: 통화 원음은 저장하지 않는다
     await session.start(agent=FriendAgent(memory), room=ctx.room, record=False)
-    await session.generate_reply(
-        instructions="전화를 받은 상황이다. 짧게 반갑게 인사해. 기억나는 일이 있으면 하나만 가볍게 꺼내도 된다."
-    )
+    await session.generate_reply(instructions=GREETING[caller.direction])

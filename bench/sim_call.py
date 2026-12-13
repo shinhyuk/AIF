@@ -175,9 +175,16 @@ async def keep_silence(source: rtc.AudioSource, stop: asyncio.Event) -> None:
             await asyncio.sleep(delay)
 
 
-async def main(utterances: list, identity: str) -> int:
+async def main(utterances: list, identity: str, outbound: bool = False) -> int:
     clips = [await synth_utterance(t, i) for i, t in enumerate(utterances)]
     room_name = f"sim-{uuid.uuid4().hex[:8]}"
+    if outbound:
+        # scripts/call.py처럼 방을 먼저 만들어 'AI가 건 전화'로 표시한다 (벨 울림 단계는 없음)
+        lk = api.LiveKitAPI(os.getenv("LIVEKIT_URL", "ws://localhost:7880").replace("ws", "http", 1))
+        await lk.room.create_room(
+            api.CreateRoomRequest(name=room_name, metadata=json.dumps({"direction": "out"}))
+        )
+        await lk.aclose()
     token = (
         api.AccessToken(os.getenv("LIVEKIT_API_KEY", "devkey"), os.getenv("LIVEKIT_API_SECRET", "secret"))
         .with_identity(identity)
@@ -246,9 +253,10 @@ if __name__ == "__main__":
     ap = argparse.ArgumentParser(description="합성 발신자")
     ap.add_argument("turns", nargs="?", type=int, help="기본 발화 중 앞에서 몇 턴을 쓸지")
     ap.add_argument("--script", type=Path, help="발화 목록 JSON (문자열 또는 문장 목록의 배열)")
+    ap.add_argument("--outbound", action="store_true", help="AI가 먼저 건 전화로 재현")
     ap.add_argument("--identity", default="sim-caller", help="LiveKit 참가자 identity (기억은 이 단위로 쌓인다)")
     args = ap.parse_args()
     lines = json.loads(args.script.read_text(encoding="utf-8")) if args.script else UTTERANCES
     if args.turns:
         lines = lines[: args.turns]
-    sys.exit(asyncio.run(main(lines, args.identity)))
+    sys.exit(asyncio.run(main(lines, args.identity, args.outbound)))

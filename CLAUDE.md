@@ -17,6 +17,7 @@
 - `web/` — 테스트용 브라우저 클라이언트 (빌드 없음, CDN)
 - `bench/` — 합성 발신자(`sim_call.py`)와 지연 로그 요약
 - `agent/src/aif_agent/memory/` — 장기 기억 (postgres+pgvector)
+- `docs/PHONE_TEST.md` — 휴대폰 번호로 걸고 받는 테스트 (LiveKit Cloud SIP)
 - `docker-compose.yml` — livekit-server(dev), postgres+pgvector, redis
 
 ## 원칙

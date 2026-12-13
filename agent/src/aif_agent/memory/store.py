@@ -147,10 +147,13 @@ class MemoryStore:
                 uid, persona,
             )
 
-    async def start_call(self, companion_id: int, room: str, direction: str = "in") -> int:
+    async def start_call(
+        self, companion_id: int, room: str, direction: str = "in", channel: str = "app"
+    ) -> int:
         return await self.pool.fetchval(
-            "INSERT INTO calls (companion_id, room, direction) VALUES ($1, $2, $3) RETURNING id",
-            companion_id, room, direction,
+            "INSERT INTO calls (companion_id, room, direction, channel)"
+            " VALUES ($1, $2, $3, $4) RETURNING id",
+            companion_id, room, direction, channel,
         )
 
     async def end_call(self, call_id: int, reason: str = "") -> None:
